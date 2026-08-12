@@ -1,0 +1,2036 @@
+const { app, BrowserWindow, dialog, ipcMain, screen } = require("electron");
+const fs = require("fs");
+const path = require("path");
+const { pathToFileURL } = require("url");
+const { execFile, spawn } = require("child_process");
+const AdmZip = require("adm-zip");
+const {
+  getProjectUndoJsonPath,
+  hasProjectUndoSnapshot,
+  saveProjectDocumentWithUndo,
+  undoProjectDocument
+} = require("./projectUndo.cjs");
+const {
+  PROJECT_PACKAGE_EXTENSION,
+  dehydrateProjectDocumentAssetPaths,
+  exportProjectPackage,
+  hydrateProjectDocumentAssetPaths,
+  importProjectPackage
+} = require("./projectPackage.cjs");
+
+app.setName("歌词投影控制台");
+
+let mainWindow;
+let projectorWindow;
+let voiceProcess = null;
+let voiceStopRequested = false;
+let selectedVoiceRecognitionModel = "vosk";
+let runningVoiceRecognitionModel = "vosk";
+let currentVoiceGrammar = ["[unk]"];
+let currentVoiceGrammarSongTitle = "";
+let currentVoiceLanguage = "zh";
+let currentVoiceBlockSize = 2000;
+let currentVoiceInputMode = "computer";
+let currentVoiceInputDeviceIndex = null;
+let currentVoiceInputDeviceName = "电脑默认输入设备";
+const lastUndoSnapshotAtByProjectId = Object.create(null);
+let voiceStatus = {
+  available: true,
+  running: false,
+  starting: false,
+  stage: "idle",
+  status: "idle",
+  mode: "mock",
+  reason: "真实离线语音识别尚未启动，当前可使用模拟识别。",
+  modelStatus: "真实离线语音识别尚未启动，当前可使用模拟识别。",
+  recognitionModel: selectedVoiceRecognitionModel,
+  language: currentVoiceLanguage,
+  grammarSize: currentVoiceGrammar.length,
+  songTitle: currentVoiceGrammarSongTitle,
+  inputMode: currentVoiceInputMode,
+  inputDeviceIndex: currentVoiceInputDeviceIndex,
+  inputDeviceName: currentVoiceInputDeviceName
+};
+
+function getProjectorWindowState() {
+  const hasProjectorWindow = Boolean(projectorWindow && !projectorWindow.isDestroyed());
+  return {
+    isOpen: hasProjectorWindow && projectorWindow.isVisible(),
+    isVisible: hasProjectorWindow && projectorWindow.isVisible()
+  };
+}
+
+function notifyProjectorWindowState() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+
+  mainWindow.webContents.send("projector:window-state", getProjectorWindowState());
+}
+
+const jiyanZipPath = "/Applications/极演投影.app/Contents/Resources/app/assets/db.zip";
+const bundledModelNames = [
+  "vosk-model-small-cn-0.22",
+  "vosk-model-small-en-us-0.15"
+];
+let cachedNearbyProjectRoot;
+
+function isNearbyProjectRoot(candidatePath) {
+  if (!candidatePath) {
+    return false;
+  }
+
+  return fs.existsSync(path.join(candidatePath, "package.json"))
+    && fs.existsSync(path.join(candidatePath, "src", "App.jsx"))
+    && fs.existsSync(path.join(candidatePath, "electron", "main.cjs"));
+}
+
+// Allow packaged builds stored inside the repo to reuse the local project runtime.
+function getNearbyProjectRoot() {
+  if (cachedNearbyProjectRoot !== undefined) {
+    return cachedNearbyProjectRoot;
+  }
+
+  const searchBases = [];
+  if (process.resourcesPath) {
+    searchBases.push(process.resourcesPath);
+  }
+  if (process.execPath) {
+    searchBases.push(path.dirname(process.execPath));
+  }
+
+  for (const basePath of searchBases) {
+    let currentPath = path.resolve(basePath);
+
+    for (let depth = 0; depth < 8; depth += 1) {
+      if (isNearbyProjectRoot(currentPath)) {
+        cachedNearbyProjectRoot = currentPath;
+        return currentPath;
+      }
+
+      const parentPath = path.dirname(currentPath);
+      if (parentPath === currentPath) {
+        break;
+      }
+      currentPath = parentPath;
+    }
+  }
+
+  cachedNearbyProjectRoot = null;
+  return null;
+}
+
+function getDevRoot() {
+  return process.cwd();
+}
+
+function getAppRoot() {
+  if (app.isPackaged) {
+    return app.getAppPath();
+  }
+  return getDevRoot();
+}
+
+function getWritableUserDataDir() {
+  if (app.isPackaged) {
+    return path.join(app.getPath("userData"), "user-data");
+  }
+  return path.join(getDevRoot(), "user-data");
+}
+
+function getPackagedResourcePath(...parts) {
+  if (app.isPackaged) {
+    const packagedPath = path.join(process.resourcesPath, ...parts);
+    if (fs.existsSync(packagedPath)) {
+      return packagedPath;
+    }
+
+    const nearbyProjectRoot = getNearbyProjectRoot();
+    if (nearbyProjectRoot) {
+      const fallbackPath = path.join(nearbyProjectRoot, ...parts);
+      if (fs.existsSync(fallbackPath)) {
+        return fallbackPath;
+      }
+    }
+
+    return packagedPath;
+  }
+  return path.join(getDevRoot(), ...parts);
+}
+
+function getUserDataSubdir(...segments) {
+  return path.join(getWritableUserDataDir(), ...segments);
+}
+
+function getProjectsDir() {
+  return path.join(app.getPath("userData"), "projects");
+}
+
+function getProjectDir(projectId) {
+  const safeProjectId = String(projectId || "").trim();
+  if (!/^[a-zA-Z0-9_-]+$/.test(safeProjectId)) {
+    throw new Error("项目ID无效");
+  }
+  return path.join(getProjectsDir(), safeProjectId);
+}
+
+function getProjectJsonPath(projectId) {
+  return path.join(getProjectDir(projectId), "project.json");
+}
+
+function createProjectId() {
+  return `project-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function createEmptyProjectData() {
+  return {
+    songs: [],
+    slides: [],
+    settings: {},
+    voiceSettings: {},
+    musicSettings: {},
+    backgroundSettings: {}
+  };
+}
+
+function normalizeProjectData(data = {}) {
+  return {
+    ...data,
+    songs: Array.isArray(data.songs) ? data.songs : [],
+    slides: Array.isArray(data.slides) ? data.slides : [],
+    settings: data.settings && typeof data.settings === "object" ? data.settings : {},
+    voiceSettings: data.voiceSettings && typeof data.voiceSettings === "object" ? data.voiceSettings : {},
+    musicSettings: data.musicSettings && typeof data.musicSettings === "object" ? data.musicSettings : {},
+    backgroundSettings: data.backgroundSettings && typeof data.backgroundSettings === "object" ? data.backgroundSettings : {}
+  };
+}
+
+function normalizeProjectDocument(project = {}) {
+  const now = new Date().toISOString();
+  return {
+    id: String(project.id || "").trim(),
+    name: String(project.name || "未命名项目").trim() || "未命名项目",
+    cover: project.cover || "",
+    createdAt: project.createdAt || now,
+    updatedAt: project.updatedAt || project.createdAt || now,
+    data: normalizeProjectData(project.data || {})
+  };
+}
+
+function toProjectSummary(project) {
+  return {
+    id: project.id,
+    name: project.name,
+    cover: project.cover || "",
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt
+  };
+}
+
+function ensureProjectAssetsDir(projectId) {
+  const assetsDir = path.join(getProjectDir(projectId), "assets");
+  for (const segment of ["backgrounds", "music", "images", "covers"]) {
+    fs.mkdirSync(path.join(assetsDir, segment), { recursive: true });
+  }
+}
+
+function readStoredProjectDocument(projectId) {
+  const projectPath = getProjectJsonPath(projectId);
+  const raw = fs.readFileSync(projectPath, "utf8");
+  return normalizeProjectDocument(JSON.parse(raw));
+}
+
+function readProjectDocument(projectId) {
+  return hydrateProjectDocumentAssetPaths(readStoredProjectDocument(projectId), getProjectDir(projectId));
+}
+
+function writeProjectDocument(project) {
+  const normalizedProject = normalizeProjectDocument(project);
+  const projectDir = getProjectDir(normalizedProject.id);
+  const storedProject = dehydrateProjectDocumentAssetPaths(normalizedProject, projectDir);
+  fs.mkdirSync(projectDir, { recursive: true });
+  ensureProjectAssetsDir(normalizedProject.id);
+  fs.writeFileSync(
+    getProjectJsonPath(normalizedProject.id),
+    JSON.stringify(storedProject, null, 2),
+    "utf8"
+  );
+  return hydrateProjectDocumentAssetPaths(storedProject, projectDir);
+}
+
+function sanitizeProjectPackageFileName(projectName) {
+  const trimmedName = String(projectName || "未命名项目").trim() || "未命名项目";
+  const safeName = trimmedName.replace(/[\\/:*?"<>|]+/g, "-").replace(/\s+/g, " ").trim() || "未命名项目";
+  return `${safeName}${PROJECT_PACKAGE_EXTENSION}`;
+}
+
+function ensureDirectory(dirPath, description) {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+    return { ok: true, dirPath };
+  } catch (error) {
+    console.error(`[user-data] 创建${description}失败:`, error);
+    return {
+      ok: false,
+      dirPath,
+      message: `创建${description}失败：${error.message}`
+    };
+  }
+}
+
+function ensureUserDataDir() {
+  return ensureDirectory(getWritableUserDataDir(), "用户数据目录");
+}
+
+function getSongsDir() {
+  return getUserDataSubdir("songs");
+}
+
+function getDatabaseDir() {
+  return getUserDataSubdir("database");
+}
+
+function getExternalDbDir() {
+  return getUserDataSubdir("external-db");
+}
+
+function getBackgroundsDir() {
+  return getUserDataSubdir("backgrounds");
+}
+
+function getMusicDir() {
+  return getUserDataSubdir("music");
+}
+
+function getModelsDir() {
+  return getUserDataSubdir("models");
+}
+
+function getWritableModelsDir() {
+  return path.join(getWritableUserDataDir(), "models");
+}
+
+function getBundledModelsDir() {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, "bundled-models");
+  }
+  return path.join(getDevRoot(), "user-data", "models");
+}
+
+function getJiyanDbPath() {
+  return path.join(getExternalDbDir(), "JiyanSongs.db");
+}
+
+function directoryHasContents(dirPath) {
+  try {
+    return fs.existsSync(dirPath) && fs.readdirSync(dirPath).length > 0;
+  } catch (error) {
+    console.error(`[models] 检查目录内容失败: ${dirPath}`, error);
+    return false;
+  }
+}
+
+function copyDirRecursive(sourceDir, targetDir) {
+  const entries = fs.readdirSync(sourceDir, { withFileTypes: true });
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  for (const entry of entries) {
+    const sourcePath = path.join(sourceDir, entry.name);
+    const targetPath = path.join(targetDir, entry.name);
+
+    if (entry.isDirectory()) {
+      copyDirRecursive(sourcePath, targetPath);
+      continue;
+    }
+
+    fs.copyFileSync(sourcePath, targetPath);
+  }
+}
+
+function copyDirIfMissing(sourceDir, targetDir) {
+  if (directoryHasContents(targetDir)) {
+    return false;
+  }
+
+  if (!fs.existsSync(sourceDir)) {
+    throw new Error(`源目录不存在：${sourceDir}`);
+  }
+
+  fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+  copyDirRecursive(sourceDir, targetDir);
+  return true;
+}
+
+function ensureBundledModelsInstalled() {
+  if (!app.isPackaged) {
+    return;
+  }
+
+  const bundledModelsDir = getBundledModelsDir();
+  const writableModelsDir = getWritableModelsDir();
+
+  if (!fs.existsSync(bundledModelsDir)) {
+    console.log("[models] 未找到内置模型目录，跳过安装", bundledModelsDir);
+    return;
+  }
+
+  console.log("[models] 发现内置模型", bundledModelsDir);
+
+  for (const modelName of bundledModelNames) {
+    const sourceDir = path.join(bundledModelsDir, modelName);
+    const targetDir = path.join(writableModelsDir, modelName);
+    const modelLabel = modelName.includes("-en-") ? "英文模型" : "中文模型";
+
+    if (!fs.existsSync(sourceDir)) {
+      console.log(`[models] 内置${modelLabel}不存在，跳过`, sourceDir);
+      continue;
+    }
+
+    try {
+      if (directoryHasContents(targetDir)) {
+        console.log(`[models] ${modelLabel}已存在，跳过复制`, targetDir);
+        continue;
+      }
+
+      console.log(`[models] 正在复制${modelLabel}`, {
+        sourceDir,
+        targetDir
+      });
+      copyDirIfMissing(sourceDir, targetDir);
+    } catch (error) {
+      console.error(`[models] 复制${modelLabel}失败`, {
+        sourceDir,
+        targetDir,
+        reason: error.message
+      });
+    }
+  }
+}
+
+function ensureExternalDbDir() {
+  const userDataResult = ensureUserDataDir();
+  if (!userDataResult.ok) {
+    return userDataResult;
+  }
+  return ensureDirectory(getExternalDbDir(), "外部数据库目录");
+}
+
+function ensureBackgroundsDir() {
+  const userDataResult = ensureUserDataDir();
+  if (!userDataResult.ok) {
+    return userDataResult;
+  }
+  return ensureDirectory(getBackgroundsDir(), "背景图片目录");
+}
+
+function ensureMusicDir() {
+  const userDataResult = ensureUserDataDir();
+  if (!userDataResult.ok) {
+    return userDataResult;
+  }
+  return ensureDirectory(getMusicDir(), "背景音乐目录");
+}
+
+function ensureSongsDir() {
+  const userDataResult = ensureUserDataDir();
+  if (!userDataResult.ok) {
+    return userDataResult;
+  }
+  return ensureDirectory(getSongsDir(), "歌曲目录");
+}
+
+function ensureDatabaseDir() {
+  const userDataResult = ensureUserDataDir();
+  if (!userDataResult.ok) {
+    return userDataResult;
+  }
+  return ensureDirectory(getDatabaseDir(), "数据库目录");
+}
+
+function ensureModelsDir() {
+  const userDataResult = ensureUserDataDir();
+  if (!userDataResult.ok) {
+    return userDataResult;
+  }
+  return ensureDirectory(getWritableModelsDir(), "模型目录");
+}
+
+function initializeWritableUserDataDirs() {
+  const ensureResults = [
+    ensureUserDataDir(),
+    ensureBackgroundsDir(),
+    ensureSongsDir(),
+    ensureDatabaseDir(),
+    ensureExternalDbDir(),
+    ensureModelsDir()
+  ];
+
+  for (const result of ensureResults) {
+    if (!result.ok) {
+      console.error(`[startup] ${result.message}`);
+    }
+  }
+}
+
+function registerProjectIpc() {
+  ipcMain.handle("list-projects", async () => {
+    try {
+      fs.mkdirSync(getProjectsDir(), { recursive: true });
+      const projects = fs.readdirSync(getProjectsDir(), { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => {
+          try {
+            return toProjectSummary(readProjectDocument(entry.name));
+          } catch (error) {
+            console.error(`[projects] 读取项目失败: ${entry.name}`, error);
+            return null;
+          }
+        })
+        .filter(Boolean)
+        .sort((left, right) => String(right.updatedAt || "").localeCompare(String(left.updatedAt || "")));
+
+      return { ok: true, projects };
+    } catch (error) {
+      console.error("[projects] 获取项目列表失败", error);
+      return { ok: false, message: `获取项目列表失败：${error.message}`, projects: [] };
+    }
+  });
+
+  ipcMain.handle("create-project", async (_event, payload = {}) => {
+    try {
+      const now = new Date().toISOString();
+      const id = createProjectId();
+      const project = writeProjectDocument({
+        id,
+        name: String(payload.name || "新项目").trim() || "新项目",
+        cover: payload.cover || "",
+        createdAt: now,
+        updatedAt: now,
+        data: normalizeProjectData(payload.data || createEmptyProjectData())
+      });
+
+      return { ok: true, project, hasUndo: false };
+    } catch (error) {
+      console.error("[projects] 创建项目失败", error);
+      return { ok: false, message: `创建项目失败：${error.message}` };
+    }
+  });
+
+  ipcMain.handle("read-project", async (_event, payload = {}) => {
+    try {
+      const projectId = payload.projectId;
+      const project = readProjectDocument(projectId);
+      const hasUndo = hasProjectUndoSnapshot({
+        undoFilePath: getProjectUndoJsonPath(getProjectDir(projectId))
+      });
+      return { ok: true, project, hasUndo };
+    } catch (error) {
+      console.error("[projects] 读取项目失败", error);
+      return { ok: false, message: `读取项目失败：${error.message}` };
+    }
+  });
+
+  ipcMain.handle("save-project", async (_event, payload = {}) => {
+    try {
+      const existingProject = readProjectDocument(payload.projectId);
+      const nextData = payload.projectData?.data || payload.projectData || {};
+      const project = normalizeProjectDocument({
+        ...existingProject,
+        data: normalizeProjectData(nextData),
+        updatedAt: new Date().toISOString()
+      });
+      const projectDir = getProjectDir(project.id);
+      fs.mkdirSync(projectDir, { recursive: true });
+      ensureProjectAssetsDir(project.id);
+      const saveResult = saveProjectDocumentWithUndo({
+        projectId: project.id,
+        nextProjectDocument: project,
+        projectFilePath: getProjectJsonPath(project.id),
+        undoFilePath: getProjectUndoJsonPath(projectDir),
+        lastUndoSnapshotAtByProjectId,
+        now: Date.now(),
+        skipUndoSnapshot: payload.skipUndoSnapshot === true
+      });
+
+      return {
+        ok: true,
+        project: saveResult.projectDocument,
+        hasUndo: saveResult.hasUndo,
+        didWriteUndoSnapshot: saveResult.didWriteUndoSnapshot
+      };
+    } catch (error) {
+      console.error("[projects] 保存项目失败", error);
+      return { ok: false, message: `保存项目失败：${error.message}` };
+    }
+  });
+
+  ipcMain.handle("update-project-meta", async (_event, payload = {}) => {
+    try {
+      const existingProject = readProjectDocument(payload.projectId);
+      const project = writeProjectDocument({
+        ...existingProject,
+        name: payload.name !== undefined ? String(payload.name || "").trim() || existingProject.name : existingProject.name,
+        cover: payload.cover !== undefined ? payload.cover || "" : existingProject.cover,
+        updatedAt: new Date().toISOString()
+      });
+
+      return { ok: true, project: toProjectSummary(project) };
+    } catch (error) {
+      console.error("[projects] 更新项目失败", error);
+      return { ok: false, message: `更新项目失败：${error.message}` };
+    }
+  });
+
+  ipcMain.handle("has-project-undo", async (_event, payload = {}) => {
+    try {
+      const projectId = String(payload.projectId || "").trim();
+      return {
+        ok: true,
+        hasUndo: hasProjectUndoSnapshot({
+          undoFilePath: getProjectUndoJsonPath(getProjectDir(projectId))
+        })
+      };
+    } catch (error) {
+      console.error("[projects] 查询撤回快照失败", error);
+      return { ok: false, message: `查询撤回快照失败：${error.message}`, hasUndo: false };
+    }
+  });
+
+  ipcMain.handle("undo-project", async (_event, payload = {}) => {
+    try {
+      const projectId = String(payload.projectId || "").trim();
+      const projectDir = getProjectDir(projectId);
+      const projectFilePath = getProjectJsonPath(projectId);
+      const undoFilePath = getProjectUndoJsonPath(projectDir);
+      const restoredDocument = undoProjectDocument({ projectFilePath, undoFilePath });
+      const project = writeProjectDocument({
+        ...normalizeProjectDocument(restoredDocument),
+        id: projectId,
+        updatedAt: new Date().toISOString()
+      });
+      delete lastUndoSnapshotAtByProjectId[projectId];
+
+      return { ok: true, project, hasUndo: false };
+    } catch (error) {
+      console.error("[projects] 撤回项目失败", error);
+      return { ok: false, message: error.message || `撤回项目失败：${error.message}` };
+    }
+  });
+
+  ipcMain.handle("export-project", async (_event, payload = {}) => {
+    try {
+      const projectId = String(payload.projectId || "").trim();
+      if (!projectId) {
+        throw new Error("项目ID无效");
+      }
+
+      const storedProject = readStoredProjectDocument(projectId);
+      const saveResult = await dialog.showSaveDialog(mainWindow, {
+        title: "导出项目",
+        defaultPath: sanitizeProjectPackageFileName(storedProject.name),
+        filters: [
+          { name: "项目包", extensions: ["projectpkg"] },
+          { name: "Zip 压缩包", extensions: ["zip"] }
+        ]
+      });
+
+      if (saveResult.canceled || !saveResult.filePath) {
+        return { ok: true, canceled: true };
+      }
+
+      const requestedPath = saveResult.filePath;
+      const finalPath = requestedPath.endsWith(".projectpkg") || requestedPath.endsWith(".zip")
+        ? requestedPath
+        : `${requestedPath}${PROJECT_PACKAGE_EXTENSION}`;
+      const exportResult = await exportProjectPackage({
+        projectId,
+        projectDir: getProjectDir(projectId),
+        outputFilePath: finalPath,
+        projectDocument: storedProject
+      });
+
+      return {
+        ok: true,
+        canceled: false,
+        filePath: exportResult.outputFilePath,
+        warnings: exportResult.warnings
+      };
+    } catch (error) {
+      console.error("[projects] 导出项目失败", error);
+      return { ok: false, message: `导出项目失败：${error.message}` };
+    }
+  });
+
+  ipcMain.handle("import-project", async () => {
+    try {
+      const openResult = await dialog.showOpenDialog(mainWindow, {
+        title: "导入项目",
+        properties: ["openFile"],
+        filters: [
+          { name: "项目包", extensions: ["projectpkg", "zip"] }
+        ]
+      });
+
+      if (openResult.canceled || !openResult.filePaths?.[0]) {
+        return { ok: true, canceled: true };
+      }
+
+      const importResult = await importProjectPackage({
+        packageFilePath: openResult.filePaths[0],
+        projectsDir: getProjectsDir(),
+        createProjectId,
+        now: new Date().toISOString()
+      });
+      const importedProject = hydrateProjectDocumentAssetPaths(importResult.project, importResult.projectDir);
+
+      return {
+        ok: true,
+        canceled: false,
+        project: toProjectSummary(importedProject)
+      };
+    } catch (error) {
+      console.error("[projects] 导入项目失败", error);
+      return { ok: false, message: `导入项目失败：${error.message}` };
+    }
+  });
+}
+
+function normalizeVoiceRecognitionModel(model) {
+  return model === "sensevoice" ? "sensevoice" : "vosk";
+}
+
+function getVoiceWorkerPath(model = "vosk") {
+  return model === "sensevoice"
+    ? getPackagedResourcePath("scripts", "sensevoice_worker.py")
+    : getPackagedResourcePath("voice", "vosk_worker.py");
+}
+
+function getVoiceProjectRoot() {
+  if (app.isPackaged) {
+    return app.getPath("userData");
+  }
+  return getDevRoot();
+}
+
+function getSenseVoiceModelDir() {
+  const runtimeModelDir = path.join(getVoiceProjectRoot(), "models", "SenseVoiceSmall");
+  if (fs.existsSync(path.join(runtimeModelDir, "model.pt"))) {
+    return runtimeModelDir;
+  }
+
+  if (app.isPackaged) {
+    const nearbyProjectRoot = getNearbyProjectRoot();
+    if (nearbyProjectRoot) {
+      const fallbackModelDir = path.join(nearbyProjectRoot, "models", "SenseVoiceSmall");
+      if (fs.existsSync(path.join(fallbackModelDir, "model.pt"))) {
+        return fallbackModelDir;
+      }
+    }
+  }
+
+  return runtimeModelDir;
+}
+
+function getPythonExecutable(model = "vosk") {
+  const appRoot = getAppRoot();
+  const nearbyProjectRoot = app.isPackaged ? getNearbyProjectRoot() : null;
+  if (model === "sensevoice") {
+    const senseVoiceCandidates = [
+      path.join(appRoot, ".venv-sensevoice", "bin", "python"),
+      path.join(appRoot, ".venv-sensevoice", "bin", "python3"),
+      nearbyProjectRoot ? path.join(nearbyProjectRoot, ".venv-sensevoice", "bin", "python") : null,
+      nearbyProjectRoot ? path.join(nearbyProjectRoot, ".venv-sensevoice", "bin", "python3") : null
+    ];
+    return senseVoiceCandidates.find((candidate) => candidate && fs.existsSync(candidate)) || null;
+  }
+
+  const voskCandidates = [
+    path.join(appRoot, ".venv", "bin", "python"),
+    path.join(appRoot, ".venv", "bin", "python3"),
+    nearbyProjectRoot ? path.join(nearbyProjectRoot, ".venv", "bin", "python") : null,
+    nearbyProjectRoot ? path.join(nearbyProjectRoot, ".venv", "bin", "python3") : null
+  ];
+  return voskCandidates.find((candidate) => candidate && fs.existsSync(candidate)) || "python3";
+}
+
+function sendVoiceMessage(data) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("voice:message", data);
+  }
+}
+
+function isVoiceStatusActive(status) {
+  const stage = String(status?.stage || "");
+  const normalizedStatus = String(status?.status || "");
+
+  return status?.running === true
+    || ["ready", "running", "recognizing"].includes(stage)
+    || ["running", "recognizing"].includes(normalizedStatus);
+}
+
+function isVoiceStatusTerminal(status) {
+  const stage = String(status?.stage || "");
+  const normalizedStatus = String(status?.status || "");
+
+  return ["error", "failed", "exit", "exited", "stopped"].includes(stage)
+    || ["error", "failed", "exit", "exited", "stopped"].includes(normalizedStatus);
+}
+
+function updateVoiceStatus(status) {
+  const running = isVoiceStatusActive(status)
+    ? true
+    : typeof status?.running === "boolean"
+      ? status.running
+      : voiceStatus.running;
+
+  voiceStatus = {
+    ...voiceStatus,
+    ...status,
+    running,
+    starting: typeof status?.starting === "boolean"
+      ? status.starting
+      : running || status?.available === false || isVoiceStatusTerminal(status)
+        ? false
+        : voiceStatus.starting,
+    stage: status?.stage || voiceStatus.stage,
+    status: status?.status || voiceStatus.status,
+    recognitionModel: normalizeVoiceRecognitionModel(
+      status?.recognitionModel
+        || (voiceProcess ? runningVoiceRecognitionModel : selectedVoiceRecognitionModel)
+    ),
+    language: status?.language ? normalizeVoiceLanguage(status.language) : currentVoiceLanguage,
+    grammarSize: status?.grammarSize ?? currentVoiceGrammar.length,
+    songTitle: status?.songTitle ?? currentVoiceGrammarSongTitle,
+    modelStatus: status?.modelStatus || status?.reason || voiceStatus.modelStatus,
+    type: "status"
+  };
+  sendVoiceMessage(voiceStatus);
+  return voiceStatus;
+}
+
+function buildVoiceStartingStatus(model, workerPath) {
+  const isSenseVoice = model === "sensevoice";
+  const message = isSenseVoice ? "SenseVoice 模型加载中..." : "Vosk 启动中...";
+
+  return {
+    ok: true,
+    status: "starting",
+    stage: "starting",
+    starting: true,
+    available: true,
+    running: false,
+    mode: "offline",
+    reason: message,
+    modelStatus: message,
+    recognitionModel: model,
+    language: isSenseVoice ? "zh" : currentVoiceLanguage,
+    grammarSize: currentVoiceGrammar.length,
+    songTitle: currentVoiceGrammarSongTitle,
+    workerPath,
+    inputMode: currentVoiceInputMode,
+    inputDeviceIndex: currentVoiceInputDeviceIndex,
+    inputDeviceName: currentVoiceInputDeviceName
+  };
+}
+
+function startVoskVoiceWorker(workerPath, projectRoot) {
+  if (!fs.existsSync(workerPath)) {
+    return {
+      ok: false,
+      message: "未找到离线语音识别 worker"
+    };
+  }
+
+  const pythonPath = getPythonExecutable("vosk");
+  const workerArgs = [
+    workerPath,
+    projectRoot,
+    String(currentVoiceBlockSize),
+    currentVoiceLanguage
+  ];
+  if (currentVoiceInputDeviceIndex !== null) {
+    workerArgs.push(String(currentVoiceInputDeviceIndex));
+  }
+
+  return {
+    ok: true,
+    pythonPath,
+    process: spawn(
+      pythonPath,
+      workerArgs,
+      {
+        cwd: projectRoot,
+        stdio: ["pipe", "pipe", "pipe"]
+      }
+    )
+  };
+}
+
+function startSenseVoiceWorker(workerPath, projectRoot) {
+  if (!fs.existsSync(workerPath)) {
+    return {
+      ok: false,
+      message: "未找到 SenseVoice worker"
+    };
+  }
+
+  const pythonPath = getPythonExecutable("sensevoice");
+  if (!pythonPath) {
+    return {
+      ok: false,
+      message: "SenseVoice 启动失败，请确认已安装 .venv-sensevoice 依赖并下载模型；可切回 Vosk 快速模式",
+      modelStatus: "SenseVoice 启动失败，请确认已安装依赖并下载模型"
+    };
+  }
+
+  const modelDir = getSenseVoiceModelDir();
+  if (!fs.existsSync(modelDir)) {
+    return {
+      ok: false,
+      message: "未找到 SenseVoice 模型目录，请确认 models/SenseVoiceSmall 已准备完成",
+      modelStatus: "未找到 SenseVoice 模型目录"
+    };
+  }
+
+  const workerArgs = [
+    workerPath,
+    projectRoot,
+    String(currentVoiceBlockSize),
+    currentVoiceLanguage
+  ];
+  if (currentVoiceInputDeviceIndex !== null) {
+    workerArgs.push(String(currentVoiceInputDeviceIndex));
+  }
+
+  return {
+    ok: true,
+    pythonPath,
+    process: spawn(
+      pythonPath,
+      workerArgs,
+      {
+        cwd: projectRoot,
+        stdio: ["pipe", "pipe", "pipe"]
+      }
+    )
+  };
+}
+
+function stopVoiceProcess() {
+  if (voiceProcess) {
+    voiceStopRequested = true;
+    voiceProcess.kill();
+    voiceProcess = null;
+  }
+}
+
+function normalizeVoiceGrammar(grammar) {
+  const normalized = Array.isArray(grammar)
+    ? grammar
+        .map((item) => String(item || "").trim())
+        .filter(Boolean)
+    : [];
+  const uniqueGrammar = Array.from(new Set(normalized)).slice(0, 800);
+  if (!uniqueGrammar.includes("[unk]")) {
+    uniqueGrammar.push("[unk]");
+  }
+  return uniqueGrammar;
+}
+
+function normalizeVoiceBlockSize(blockSize) {
+  const number = Number(blockSize);
+  if ([1600, 2000, 4000].includes(number)) return number;
+  return 2000;
+}
+
+function normalizeVoiceLanguage(language) {
+  return language === "en" ? "en" : "zh";
+}
+
+function normalizeVoiceInputMode(mode) {
+  return mode === "mixer" ? "mixer" : "computer";
+}
+
+function normalizeVoiceInputDeviceIndex(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isInteger(number) && number >= 0 ? number : null;
+}
+
+function normalizeVoiceInputDeviceName(name, inputMode = "computer") {
+  const trimmedName = String(name || "").trim();
+  if (trimmedName) return trimmedName;
+  return inputMode === "mixer" ? "调音台输入设备" : "电脑默认输入设备";
+}
+
+function getImageExtensionFromMime(mimeType) {
+  const mimeMap = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "image/svg+xml": ".svg"
+  };
+  return mimeMap[mimeType] || "";
+}
+
+function sanitizeFileName(fileName, fallbackExtension = ".png") {
+  const parsed = path.parse(String(fileName || ""));
+  const safeBaseName = (parsed.name || "image")
+    .normalize("NFKD")
+    .replace(/[^\w.-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .toLowerCase() || "image";
+  const safeExtension = (parsed.ext || fallbackExtension || ".png")
+    .replace(/[^.\w-]+/g, "")
+    .toLowerCase() || ".png";
+  return `${safeBaseName}${safeExtension.startsWith(".") ? safeExtension : `.${safeExtension}`}`;
+}
+
+function parseDataUrlImage(dataUrl) {
+  const match = String(dataUrl || "").match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
+  if (!match) {
+    throw new Error("无效的图片 Data URL");
+  }
+
+  const [, mimeType, base64Data] = match;
+  return {
+    mimeType,
+    buffer: Buffer.from(base64Data, "base64")
+  };
+}
+
+function parseDataUrlAudio(dataUrl) {
+  const match = String(dataUrl || "").match(/^data:(audio\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
+  if (!match) {
+    throw new Error("无效的音频 Data URL");
+  }
+
+  const [, mimeType, base64Data] = match;
+  return {
+    mimeType,
+    buffer: Buffer.from(base64Data, "base64")
+  };
+}
+
+function getAudioExtensionFromMime(mimeType) {
+  const normalizedMimeType = String(mimeType || "").toLowerCase();
+  if (normalizedMimeType === "audio/mpeg" || normalizedMimeType === "audio/mp3") return ".mp3";
+  if (normalizedMimeType === "audio/wav" || normalizedMimeType === "audio/x-wav" || normalizedMimeType === "audio/wave") return ".wav";
+  if (normalizedMimeType === "audio/mp4" || normalizedMimeType === "audio/x-m4a") return ".m4a";
+  if (normalizedMimeType === "audio/aac") return ".aac";
+  if (normalizedMimeType === "audio/ogg") return ".ogg";
+  if (normalizedMimeType === "audio/flac" || normalizedMimeType === "audio/x-flac") return ".flac";
+  return "";
+}
+
+const allowedMusicExtensions = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"]);
+
+function registerImageIpc() {
+  ipcMain.handle("image:save-to-backgrounds", async (_event, payload = {}) => {
+    try {
+      const { dataUrl, fileName, category } = payload;
+      if (!dataUrl || !fileName) {
+        return {
+          ok: false,
+          message: "缺少图片数据或文件名"
+        };
+      }
+
+      const { mimeType, buffer } = parseDataUrlImage(dataUrl);
+      const backgroundsDirResult = ensureBackgroundsDir();
+      if (!backgroundsDirResult.ok) {
+        return {
+          ok: false,
+          message: backgroundsDirResult.message
+        };
+      }
+
+      const safeCategory = String(category || "image")
+        .replace(/[^\w-]+/g, "-")
+        .replace(/-+/g, "-")
+        .replace(/^-|-$/g, "")
+        .toLowerCase();
+      const extensionFromMime = getImageExtensionFromMime(mimeType);
+      const safeOriginalName = sanitizeFileName(fileName, extensionFromMime || ".png");
+      const generatedFileName = `${Date.now()}${safeCategory ? `-${safeCategory}` : ""}-${safeOriginalName}`;
+      const filePath = path.join(getBackgroundsDir(), generatedFileName);
+
+      await fs.promises.writeFile(filePath, buffer);
+
+      return {
+        ok: true,
+        filePath,
+        fileUrl: pathToFileURL(filePath).href,
+        fileName: generatedFileName
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        message: `保存图片失败：${error.message}`
+      };
+    }
+  });
+}
+
+function registerMusicIpc() {
+  ipcMain.handle("import-music-file", async (_event, payload = {}) => {
+    try {
+      const sourcePath = typeof payload === "string" ? payload : payload?.sourcePath;
+      const fileName =
+        typeof payload === "string"
+          ? path.basename(payload)
+          : String(payload?.fileName || path.basename(sourcePath || "") || "").trim();
+      const musicDirResult = ensureMusicDir();
+      if (!musicDirResult.ok) {
+        return {
+          ok: false,
+          message: musicDirResult.message
+        };
+      }
+
+      if (sourcePath) {
+        if (!fs.existsSync(sourcePath)) {
+          return {
+            ok: false,
+            message: "源音频文件不存在"
+          };
+        }
+
+        const sourceExtension = path.extname(sourcePath).toLowerCase();
+        if (!allowedMusicExtensions.has(sourceExtension)) {
+          return {
+            ok: false,
+            message: "仅支持 mp3、wav、m4a、aac、ogg、flac 音频文件"
+          };
+        }
+
+        const safeOriginalName = sanitizeFileName(path.basename(sourcePath), sourceExtension || ".mp3");
+        const targetFileName = `${Date.now()}-music-${safeOriginalName}`;
+        const targetPath = path.join(getMusicDir(), targetFileName);
+        await fs.promises.copyFile(sourcePath, targetPath);
+
+        return {
+          ok: true,
+          fileName: targetFileName,
+          filePath: targetPath,
+          fileUrl: pathToFileURL(targetPath).href
+        };
+      }
+
+      if (!payload?.dataUrl || !fileName) {
+        return {
+          ok: false,
+          message: "缺少音频文件内容"
+        };
+      }
+
+      const { mimeType, buffer } = parseDataUrlAudio(payload.dataUrl);
+      const extensionFromMime = getAudioExtensionFromMime(mimeType);
+      const fileExtension = path.extname(fileName).toLowerCase() || extensionFromMime;
+
+      if (!allowedMusicExtensions.has(fileExtension)) {
+        return {
+          ok: false,
+          message: "仅支持 mp3、wav、m4a、aac、ogg、flac 音频文件"
+        };
+      }
+
+      const safeOriginalName = sanitizeFileName(fileName, fileExtension || ".mp3");
+      const targetFileName = `${Date.now()}-music-${safeOriginalName}`;
+      const targetPath = path.join(getMusicDir(), targetFileName);
+      await fs.promises.writeFile(targetPath, buffer);
+
+      return {
+        ok: true,
+        fileName: targetFileName,
+        filePath: targetPath,
+        fileUrl: pathToFileURL(targetPath).href
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        message: `导入音乐失败：${error.message}`
+      };
+    }
+  });
+}
+
+function sendVoiceGrammarToWorker() {
+  if (!voiceProcess || !voiceProcess.stdin || voiceProcess.stdin.destroyed) {
+    return { ok: false, message: "语音识别未启动，词库将在启动后应用" };
+  }
+
+  if (runningVoiceRecognitionModel === "sensevoice") {
+    return { ok: true, message: "SenseVoice 中文增强当前不使用限定词库，仍会复用现有歌词匹配" };
+  }
+
+  try {
+    voiceProcess.stdin.write(JSON.stringify({
+      type: "updateGrammar",
+      language: currentVoiceLanguage,
+      grammar: currentVoiceGrammar,
+      songTitle: currentVoiceGrammarSongTitle
+    }) + "\n");
+    return { ok: true, message: "已发送当前歌曲限定词库" };
+  } catch (error) {
+    return { ok: false, message: `发送语音词库失败：${error.message}` };
+  }
+}
+
+function listVoiceInputDevices() {
+  return new Promise((resolve) => {
+    const workerPath = getVoiceWorkerPath("vosk");
+    if (!fs.existsSync(workerPath)) {
+      resolve({
+        ok: false,
+        message: "未找到离线语音识别 worker",
+        devices: []
+      });
+      return;
+    }
+
+    const pythonPath = getPythonExecutable("vosk");
+    execFile(
+      pythonPath,
+      [workerPath, "--list-devices"],
+      { cwd: getVoiceProjectRoot() },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({
+            ok: false,
+            message: stderr?.trim() || error.message || "读取音频输入设备失败",
+            devices: []
+          });
+          return;
+        }
+
+        const lines = String(stdout || "")
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean);
+        const lastLine = lines[lines.length - 1];
+        if (!lastLine) {
+          resolve({
+            ok: false,
+            message: stderr?.trim() || "未收到音频输入设备列表",
+            devices: []
+          });
+          return;
+        }
+
+        try {
+          const parsed = JSON.parse(lastLine);
+          resolve({
+            ok: parsed.ok !== false,
+            message: parsed.message || "",
+            devices: Array.isArray(parsed.devices) ? parsed.devices : [],
+            defaultInputDeviceIndex: normalizeVoiceInputDeviceIndex(parsed.defaultInputDeviceIndex)
+          });
+        } catch (parseError) {
+          resolve({
+            ok: false,
+            message: `解析音频输入设备列表失败：${parseError.message}`,
+            devices: []
+          });
+        }
+      }
+    );
+  });
+}
+
+function registerVoiceIpc() {
+  ipcMain.handle("voice:get-status", async () => voiceStatus);
+
+  ipcMain.handle("voice:list-input-devices", async () => listVoiceInputDevices());
+
+  ipcMain.handle("voice:update-grammar", async (_event, payload = {}) => {
+    selectedVoiceRecognitionModel = normalizeVoiceRecognitionModel(
+      payload.voiceRecognitionModel || selectedVoiceRecognitionModel
+    );
+    currentVoiceGrammar = normalizeVoiceGrammar(payload.grammar);
+    currentVoiceGrammarSongTitle = String(payload.songTitle || "").trim();
+    currentVoiceLanguage = normalizeVoiceLanguage(payload.language);
+
+    if (voiceProcess && runningVoiceRecognitionModel === "sensevoice") {
+      return {
+        ok: true,
+        workerRunning: true,
+        grammarSize: currentVoiceGrammar.length,
+        songTitle: currentVoiceGrammarSongTitle,
+        language: currentVoiceLanguage,
+        recognitionModel: selectedVoiceRecognitionModel,
+        message: "SenseVoice 中文增强当前不使用限定词库，仍会复用现有歌词匹配"
+      };
+    }
+
+    if (!voiceProcess && selectedVoiceRecognitionModel === "sensevoice") {
+      return {
+        ok: true,
+        workerRunning: false,
+        grammarSize: currentVoiceGrammar.length,
+        songTitle: currentVoiceGrammarSongTitle,
+        language: currentVoiceLanguage,
+        recognitionModel: selectedVoiceRecognitionModel,
+        message: "SenseVoice 中文增强当前不使用限定词库，启动后会直接复用现有歌词匹配"
+      };
+    }
+
+    const sendResult = sendVoiceGrammarToWorker();
+    return {
+      ok: sendResult.ok || !voiceProcess,
+      workerRunning: Boolean(voiceProcess),
+      grammarSize: currentVoiceGrammar.length,
+      songTitle: currentVoiceGrammarSongTitle,
+      language: currentVoiceLanguage,
+      recognitionModel: voiceProcess ? runningVoiceRecognitionModel : selectedVoiceRecognitionModel,
+      message: sendResult.message
+    };
+  });
+
+  ipcMain.handle("voice:start", async (_event, options = {}) => {
+    selectedVoiceRecognitionModel = normalizeVoiceRecognitionModel(
+      options.voiceRecognitionModel || selectedVoiceRecognitionModel
+    );
+    currentVoiceBlockSize = normalizeVoiceBlockSize(options.blockSize || currentVoiceBlockSize);
+    currentVoiceLanguage = selectedVoiceRecognitionModel === "sensevoice"
+      ? "zh"
+      : normalizeVoiceLanguage(options.language || currentVoiceLanguage);
+    currentVoiceInputMode = normalizeVoiceInputMode(options.inputMode);
+    currentVoiceInputDeviceIndex = currentVoiceInputMode === "mixer"
+      ? normalizeVoiceInputDeviceIndex(options.inputDeviceIndex)
+      : null;
+    currentVoiceInputDeviceName = normalizeVoiceInputDeviceName(
+      options.inputDeviceName,
+      currentVoiceInputMode
+    );
+    const workerPath = getVoiceWorkerPath(selectedVoiceRecognitionModel);
+    const projectRoot = getVoiceProjectRoot();
+
+    if (voiceProcess) {
+      sendVoiceGrammarToWorker();
+      return updateVoiceStatus({
+        running: voiceStatus.running,
+        available: voiceStatus.available,
+        mode: voiceStatus.mode,
+        reason: voiceStatus.reason,
+        modelPath: voiceStatus.modelPath,
+        workerPath: voiceStatus.workerPath || workerPath,
+        recognitionModel: runningVoiceRecognitionModel,
+        inputMode: voiceStatus.inputMode || currentVoiceInputMode,
+        inputDeviceIndex: voiceStatus.inputDeviceIndex ?? currentVoiceInputDeviceIndex,
+        inputDeviceName: voiceStatus.inputDeviceName || currentVoiceInputDeviceName
+      });
+    }
+
+    if (currentVoiceInputMode === "mixer" && currentVoiceInputDeviceIndex === null) {
+      return updateVoiceStatus({
+        available: false,
+        running: false,
+        mode: "offline",
+        reason: "请选择调音台输入设备后再启动识别",
+        modelStatus: "请选择调音台输入设备后再启动识别",
+        recognitionModel: selectedVoiceRecognitionModel,
+        inputMode: currentVoiceInputMode,
+        inputDeviceIndex: currentVoiceInputDeviceIndex,
+        inputDeviceName: currentVoiceInputDeviceName,
+        workerPath
+      });
+    }
+
+    if (!fs.existsSync(workerPath)) {
+      return updateVoiceStatus({
+        available: false,
+        running: false,
+        starting: false,
+        stage: "error",
+        status: "error",
+        mode: "offline",
+        reason: "未找到离线语音识别 worker",
+        recognitionModel: selectedVoiceRecognitionModel,
+        workerPath,
+        inputMode: currentVoiceInputMode,
+        inputDeviceIndex: currentVoiceInputDeviceIndex,
+        inputDeviceName: currentVoiceInputDeviceName
+      });
+    }
+
+    let stdoutBuffer = "";
+    let stderrBuffer = "";
+    let voiceStartTotalTimerActive = false;
+    let voiceStartTotalTimerEnded = false;
+    voiceStopRequested = false;
+    runningVoiceRecognitionModel = selectedVoiceRecognitionModel;
+
+    console.log("[voice] current model:", selectedVoiceRecognitionModel);
+    console.log("[voice] worker path:", workerPath);
+    console.time("[voice] start total");
+    voiceStartTotalTimerActive = true;
+
+    try {
+      console.time("[voice] spawn worker");
+      const startResult = selectedVoiceRecognitionModel === "sensevoice"
+        ? startSenseVoiceWorker(workerPath, projectRoot)
+        : startVoskVoiceWorker(workerPath, projectRoot);
+      console.timeEnd("[voice] spawn worker");
+
+      if (!startResult.ok) {
+        if (voiceStartTotalTimerActive && !voiceStartTotalTimerEnded) {
+          console.timeEnd("[voice] start total");
+          voiceStartTotalTimerEnded = true;
+        }
+        return updateVoiceStatus({
+          available: false,
+          running: false,
+          starting: false,
+          stage: "error",
+          status: "error",
+          mode: "offline",
+          reason: startResult.message,
+          modelStatus: startResult.modelStatus || startResult.message,
+          recognitionModel: selectedVoiceRecognitionModel,
+          workerPath,
+          inputMode: currentVoiceInputMode,
+          inputDeviceIndex: currentVoiceInputDeviceIndex,
+          inputDeviceName: currentVoiceInputDeviceName
+        });
+      }
+
+      console.log("[voice] python path:", startResult.pythonPath);
+      voiceProcess = startResult.process;
+    } catch (error) {
+      console.timeEnd("[voice] spawn worker");
+      voiceProcess = null;
+      if (voiceStartTotalTimerActive && !voiceStartTotalTimerEnded) {
+        console.timeEnd("[voice] start total");
+        voiceStartTotalTimerEnded = true;
+      }
+      return updateVoiceStatus({
+        available: false,
+        running: false,
+        starting: false,
+        stage: "error",
+        status: "error",
+        mode: "offline",
+        reason: `启动离线语音识别失败：${error.message}`,
+        recognitionModel: selectedVoiceRecognitionModel,
+        workerPath,
+        inputMode: currentVoiceInputMode,
+        inputDeviceIndex: currentVoiceInputDeviceIndex,
+        inputDeviceName: currentVoiceInputDeviceName
+      });
+    }
+
+    updateVoiceStatus(buildVoiceStartingStatus(selectedVoiceRecognitionModel, workerPath));
+
+    voiceProcess.stdout.setEncoding("utf8");
+    voiceProcess.stdout.on("data", (chunk) => {
+      stdoutBuffer += chunk;
+      const lines = stdoutBuffer.split(/\r?\n/);
+      stdoutBuffer = lines.pop() || "";
+
+      for (const line of lines) {
+        const trimmedLine = line.trim();
+        if (!trimmedLine) continue;
+
+        try {
+          const data = JSON.parse(trimmedLine);
+          if (data.type === "status") {
+            if ((data.stage === "ready" || data.running === true) && !voiceStartTotalTimerEnded) {
+              console.timeEnd("[voice] start total");
+              voiceStartTotalTimerEnded = true;
+            }
+            updateVoiceStatus(data);
+          } else {
+            sendVoiceMessage(data);
+          }
+        } catch {
+          console.log("[voice][stdout]", trimmedLine);
+        }
+      }
+    });
+
+    voiceProcess.stderr.setEncoding("utf8");
+    voiceProcess.stderr.on("data", (chunk) => {
+      stderrBuffer += chunk;
+    });
+
+    sendVoiceGrammarToWorker();
+
+    voiceProcess.on("error", (error) => {
+      voiceProcess = null;
+      if (voiceStartTotalTimerActive && !voiceStartTotalTimerEnded) {
+        console.timeEnd("[voice] start total");
+        voiceStartTotalTimerEnded = true;
+      }
+      updateVoiceStatus({
+        available: false,
+        running: false,
+        starting: false,
+        stage: "error",
+        status: "error",
+        mode: "offline",
+        reason: `离线语音识别进程错误：${error.message}`,
+        recognitionModel: runningVoiceRecognitionModel,
+        workerPath
+      });
+    });
+
+    voiceProcess.on("exit", () => {
+      voiceProcess = null;
+      if (voiceStartTotalTimerActive && !voiceStartTotalTimerEnded) {
+        console.timeEnd("[voice] start total");
+        voiceStartTotalTimerEnded = true;
+      }
+      if (voiceStopRequested) {
+        voiceStopRequested = false;
+        updateVoiceStatus({
+          available: true,
+          running: false,
+          starting: false,
+          stage: "stopped",
+          status: "stopped",
+          mode: "offline",
+          reason: "语音识别已停止",
+          recognitionModel: selectedVoiceRecognitionModel,
+          inputMode: currentVoiceInputMode,
+          inputDeviceIndex: currentVoiceInputDeviceIndex,
+          inputDeviceName: currentVoiceInputDeviceName
+        });
+        return;
+      }
+
+      if (voiceStatus.running || voiceStatus.starting) {
+        updateVoiceStatus({
+          available: false,
+          running: false,
+          starting: false,
+          stage: "error",
+          status: "error",
+          mode: "offline",
+          reason: stderrBuffer.trim() || "离线语音识别进程已退出",
+          recognitionModel: runningVoiceRecognitionModel,
+          workerPath,
+          inputMode: currentVoiceInputMode,
+          inputDeviceIndex: currentVoiceInputDeviceIndex,
+          inputDeviceName: currentVoiceInputDeviceName
+        });
+      }
+    });
+
+    return voiceStatus;
+  });
+
+  ipcMain.handle("voice:stop", async () => {
+    stopVoiceProcess();
+    return updateVoiceStatus({
+      available: true,
+      running: false,
+      starting: false,
+      stage: "stopped",
+      status: "stopped",
+      mode: "offline",
+      reason: "语音识别已停止",
+      recognitionModel: selectedVoiceRecognitionModel,
+      inputMode: currentVoiceInputMode,
+      inputDeviceIndex: currentVoiceInputDeviceIndex,
+      inputDeviceName: currentVoiceInputDeviceName
+    });
+  });
+}
+
+function registerExternalSongsIpc() {
+  ipcMain.handle("externalSongs:extractJiyanDb", async () => {
+    if (!fs.existsSync(jiyanZipPath)) {
+      return {
+        ok: false,
+        message: "未找到极演数据库，请确认路径是否存在"
+      };
+    }
+
+    try {
+      const externalDbDirResult = ensureExternalDbDir();
+      if (!externalDbDirResult.ok) {
+        return {
+          ok: false,
+          message: externalDbDirResult.message
+        };
+      }
+      const zip = new AdmZip(jiyanZipPath);
+      const entry = zip.getEntries().find((item) => path.basename(item.entryName) === "Songs.db");
+
+      if (!entry) {
+        return {
+          ok: false,
+          message: "压缩包中未找到 Songs.db"
+        };
+      }
+
+      const dbPath = getJiyanDbPath();
+      await fs.promises.writeFile(dbPath, entry.getData());
+
+      return {
+        ok: true,
+        dbPath,
+        message: "已准备极演数据库，可以检查结构"
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        message: `准备极演数据库失败：${error.message}`
+      };
+    }
+  });
+
+  ipcMain.handle("externalSongs:inspectJiyanDb", async () => {
+    const dbPath = getJiyanDbPath();
+
+    if (!fs.existsSync(dbPath)) {
+      return {
+        ok: false,
+        message: "未找到已提取的极演数据库，请先点击“准备极演数据库”"
+      };
+    }
+
+    const pythonCode = `
+import base64
+import json
+import sqlite3
+import sys
+
+db_path = sys.argv[1]
+
+def quote_identifier(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+def normalize_value(value):
+    if isinstance(value, bytes):
+        return {"type": "bytes", "base64": base64.b64encode(value[:120]).decode("ascii"), "length": len(value)}
+    if isinstance(value, str):
+        return value[:300]
+    return value
+
+try:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    tables = [
+        row["name"]
+        for row in cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    ]
+
+    result = {"ok": True, "dbPath": db_path, "tables": []}
+    for table_name in tables:
+        quoted_name = quote_identifier(table_name)
+        columns = [
+            {
+                "cid": row[0],
+                "name": row[1],
+                "type": row[2],
+                "notnull": bool(row[3]),
+                "defaultValue": row[4],
+                "pk": bool(row[5])
+            }
+            for row in cursor.execute(f"PRAGMA table_info({quoted_name})")
+        ]
+        sample_rows = []
+        for row in cursor.execute(f"SELECT * FROM {quoted_name} LIMIT 3"):
+            sample_rows.append({key: normalize_value(row[key]) for key in row.keys()})
+
+        result["tables"].append({
+            "name": table_name,
+            "columns": columns,
+            "sampleRows": sample_rows
+        })
+
+    conn.close()
+    print(json.dumps(result, ensure_ascii=False))
+except Exception as exc:
+    print(json.dumps({"ok": False, "message": str(exc)}, ensure_ascii=False))
+    sys.exit(1)
+`;
+
+    return new Promise((resolve) => {
+      execFile("python3", ["-c", pythonCode, dbPath], { maxBuffer: 1024 * 1024 * 4 }, (error, stdout, stderr) => {
+        const output = stdout.trim();
+        if (!output) {
+          resolve({
+            ok: false,
+            message: stderr.trim() || error?.message || "检查数据库结构失败"
+          });
+          return;
+        }
+
+        try {
+          const result = JSON.parse(output);
+          resolve(result);
+        } catch (parseError) {
+          resolve({
+            ok: false,
+            message: `解析 Python 输出失败：${parseError.message}`
+          });
+        }
+      });
+    });
+  });
+
+  ipcMain.handle("externalSongs:searchJiyanSongs", async (_event, payload = {}) => {
+    const dbPath = getJiyanDbPath();
+    const keyword = String(payload.keyword || "").trim();
+
+    if (!fs.existsSync(dbPath)) {
+      return {
+        ok: false,
+        message: "未找到已提取的极演数据库，请先点击“准备极演数据库”",
+        songs: []
+      };
+    }
+
+    if (!keyword) {
+      return {
+        ok: false,
+        message: "请输入关键词",
+        songs: []
+      };
+    }
+
+    const pythonCode = `
+import json
+import sqlite3
+import sys
+
+db_path = sys.argv[1]
+keyword = sys.argv[2].strip()
+keyword_lower = keyword.lower()
+
+def split_lyrics(content):
+    return [line.strip() for line in (content or "").splitlines() if line.strip()]
+
+try:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    like_keyword = "%" + keyword + "%"
+    lower_like_keyword = "%" + keyword_lower + "%"
+    rows = cursor.execute(
+        """
+        SELECT
+          si.id AS externalId,
+          si.name AS title,
+          COALESCE(ai.name, '') AS author,
+          COALESCE(sc.content, '') AS content
+        FROM song_info si
+        LEFT JOIN song_content sc ON si.id = sc.songId
+        LEFT JOIN song_author_info ai ON si.authorId = ai.id
+        WHERE si.name LIKE ?
+           OR sc.content LIKE ?
+           OR ai.name LIKE ?
+           OR lower(si.name) LIKE ?
+           OR lower(sc.content) LIKE ?
+           OR lower(ai.name) LIKE ?
+        ORDER BY si.id
+        LIMIT 50
+        """,
+        (like_keyword, like_keyword, like_keyword, lower_like_keyword, lower_like_keyword, lower_like_keyword)
+    ).fetchall()
+
+    songs = []
+    for row in rows:
+        lyrics = split_lyrics(row["content"])
+        matched_line = ""
+        for line in lyrics:
+            if keyword_lower in line.lower():
+                matched_line = line
+                break
+        if not matched_line and lyrics:
+            matched_line = lyrics[0] if keyword_lower in str(row["title"] or "").lower() else ""
+
+        author = row["author"] or ""
+        songs.append({
+            "externalId": row["externalId"],
+            "title": row["title"] or "",
+            "tag": author or "极演诗歌库",
+            "author": author,
+            "duration": "",
+            "lyrics": lyrics,
+            "matchedLine": matched_line,
+            "source": "jiyan"
+        })
+
+    conn.close()
+    print(json.dumps({"ok": True, "songs": songs}, ensure_ascii=False))
+except Exception as exc:
+    print(json.dumps({"ok": False, "message": str(exc), "songs": []}, ensure_ascii=False))
+    sys.exit(1)
+`;
+
+    return new Promise((resolve) => {
+      execFile("python3", ["-c", pythonCode, dbPath, keyword], { maxBuffer: 1024 * 1024 * 4 }, (error, stdout, stderr) => {
+        const output = stdout.trim();
+        if (!output) {
+          resolve({
+            ok: false,
+            message: stderr.trim() || error?.message || "搜索极演诗歌库失败",
+            songs: []
+          });
+          return;
+        }
+
+        try {
+          resolve(JSON.parse(output));
+        } catch (parseError) {
+          resolve({
+            ok: false,
+            message: `解析搜索结果失败：${parseError.message}`,
+            songs: []
+          });
+        }
+      });
+    });
+  });
+}
+
+function loadAppWindow(win, query = {}) {
+  if (!app.isPackaged) {
+    const queryString = query.screen ? `?screen=${query.screen}` : "";
+    return win.loadURL(`http://localhost:5173${queryString}`);
+  }
+
+  const indexPath = path.join(app.getAppPath(), "dist", "index.html");
+  return win.loadFile(indexPath, { query });
+}
+
+function registerWindowLoadDiagnostics(win, windowName) {
+  win.webContents.on("did-finish-load", () => {
+    console.log(`[window:${windowName}] 页面加载完成`, {
+      url: win.webContents.getURL()
+    });
+  });
+
+  win.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    console.error(`[window:${windowName}] 页面加载失败`, {
+      errorCode,
+      errorDescription,
+      validatedURL,
+      isMainFrame
+    });
+  });
+
+  win.webContents.on("render-process-gone", (_event, details) => {
+    console.error(`[window:${windowName}] 渲染进程退出`, details);
+  });
+
+  win.webContents.on("console-message", (_event, level, message, line, sourceId) => {
+    console.log(`[window:${windowName}] console`, {
+      level,
+      message,
+      line,
+      sourceId
+    });
+  });
+}
+
+function createMainWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1500,
+    height: 950,
+    minWidth: 1200,
+    minHeight: 780,
+    title: "歌词投影控制台",
+    backgroundColor: "#020617",
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      preload: path.join(__dirname, "preload.cjs")
+    }
+  });
+
+  registerWindowLoadDiagnostics(mainWindow, "main");
+  loadAppWindow(mainWindow);
+
+  mainWindow.on("closed", () => {
+    stopVoiceProcess();
+    mainWindow = null;
+    if (projectorWindow) {
+      projectorWindow.close();
+    }
+  });
+}
+
+function createProjectorWindow() {
+  if (projectorWindow && !projectorWindow.isDestroyed()) {
+    projectorWindow.focus();
+    return projectorWindow;
+  }
+
+  const displays = screen.getAllDisplays();
+  const primaryDisplay = screen.getPrimaryDisplay();
+  const externalDisplay = displays.find(
+    (display) => display.id !== primaryDisplay.id
+  );
+
+  const targetDisplay = externalDisplay || primaryDisplay;
+
+  projectorWindow = new BrowserWindow({
+    x: targetDisplay.bounds.x,
+    y: targetDisplay.bounds.y,
+    width: targetDisplay.bounds.width,
+    height: targetDisplay.bounds.height,
+    title: "投影窗口",
+    backgroundColor: "#020617",
+    fullscreen: Boolean(externalDisplay),
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      preload: path.join(__dirname, "preload.cjs")
+    }
+  });
+
+  registerWindowLoadDiagnostics(projectorWindow, "projector");
+  loadAppWindow(projectorWindow, { screen: "projector" });
+  projectorWindow.webContents.setAudioMuted(false);
+  notifyProjectorWindowState();
+
+  projectorWindow.on("show", () => {
+    projectorWindow?.webContents?.setAudioMuted(false);
+    notifyProjectorWindowState();
+  });
+
+  projectorWindow.on("hide", () => {
+    projectorWindow?.webContents?.setAudioMuted(true);
+    notifyProjectorWindowState();
+  });
+
+  projectorWindow.on("closed", () => {
+    projectorWindow = null;
+    notifyProjectorWindowState();
+  });
+
+  return projectorWindow;
+}
+
+function showProjectorWindow() {
+  const windowRef = createProjectorWindow();
+  if (!windowRef || windowRef.isDestroyed()) {
+    notifyProjectorWindowState();
+    return null;
+  }
+
+  if (windowRef.isMinimized()) {
+    windowRef.restore();
+  }
+
+  if (!windowRef.isVisible()) {
+    windowRef.show();
+  }
+
+  windowRef.focus();
+  notifyProjectorWindowState();
+  return windowRef;
+}
+
+function closeProjectorWindow() {
+  if (projectorWindow && !projectorWindow.isDestroyed()) {
+    projectorWindow.hide();
+    return;
+  }
+
+  notifyProjectorWindowState();
+}
+
+function toggleProjectorWindow() {
+  if (!projectorWindow || projectorWindow.isDestroyed()) {
+    showProjectorWindow();
+    return getProjectorWindowState();
+  }
+
+  if (projectorWindow.isVisible()) {
+    closeProjectorWindow();
+    return getProjectorWindowState();
+  }
+
+  showProjectorWindow();
+  return getProjectorWindowState();
+}
+
+function registerProjectorWindowIpc() {
+  ipcMain.handle("projector:open", () => {
+    showProjectorWindow();
+    return getProjectorWindowState();
+  });
+
+  ipcMain.handle("projector:close", () => {
+    closeProjectorWindow();
+    return getProjectorWindowState();
+  });
+
+  ipcMain.handle("projector:get-state", () => getProjectorWindowState());
+  ipcMain.handle("projection:toggle-window", () => toggleProjectorWindow());
+  ipcMain.on("projector-music-ended", (_event, payload = {}) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+
+    mainWindow.webContents.send("projector-music-ended", payload);
+  });
+}
+
+app.whenReady().then(() => {
+  console.log("isPackaged", app.isPackaged);
+  console.log("cwd", process.cwd());
+  console.log("appPath", app.getAppPath());
+  console.log("resourcesPath", process.resourcesPath);
+  console.log("userData", app.getPath("userData"));
+
+  try {
+    initializeWritableUserDataDirs();
+  } catch (error) {
+    console.error("[startup] 初始化用户数据目录失败:", error);
+  }
+
+  try {
+    ensureBundledModelsInstalled();
+  } catch (error) {
+    console.error("安装内置 Vosk 模型失败", error);
+  }
+
+  registerExternalSongsIpc();
+  registerProjectIpc();
+  registerVoiceIpc();
+  registerImageIpc();
+  registerMusicIpc();
+  registerProjectorWindowIpc();
+
+  try {
+    createMainWindow();
+  } catch (error) {
+    console.error("[startup] 创建窗口失败:", error);
+  }
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      try {
+        createMainWindow();
+      } catch (error) {
+        console.error("[startup] 激活时创建窗口失败:", error);
+      }
+    }
+  });
+}).catch((error) => {
+  console.error("[startup] app.whenReady 失败:", error);
+});
+
+app.on("window-all-closed", () => {
+  stopVoiceProcess();
+  if (process.platform !== "darwin") {
+    app.quit();
+  }
+});
+
+app.on("before-quit", () => {
+  stopVoiceProcess();
+});

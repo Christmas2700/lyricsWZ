@@ -1,0 +1,11 @@
+funasr
+modelscope
+sounddevice
+numpy
+scipy
+torch
+torchaudio
+huggingface_hub
+transformers
+tiktoken
+humanfriendly
